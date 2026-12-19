@@ -1,0 +1,18 @@
+{
+  "v": 1,
+  "job": "j01",
+  "op": "check",
+  "status": "MISMATCH",
+  "evidence": "base/result.json",
+  "attempt": "base",
+  "restoreOk": true,
+  "expected": 1000,
+  "actual": 997,
+  "missing": [998, 999, 1000],
+  "extra": [],
+  "changed": [],
+  "referenceHash": "4bab9eb6d92c2e694c172b1ef62e1fd601a9ac00a5c36a0b1622159463f7c1cc",
+  "policyHash": "ca2eaf6388f576bc2fc46cea16cd70214bfaf34673ea992f328157b6298da496",
+  "dumpHash": "88dc792b5a80019c2b29e9bcecb3e24f872e1120e0e22ee1cd838e459397a7b1",
+  "elapsedMs": 1234
+}

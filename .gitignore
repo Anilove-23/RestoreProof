@@ -1,0 +1,37 @@
+# Environment and local credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*credentials*.json
+*secret*.json
+
+# RestoreProof private runtime state, checkpoints, and run artifacts
+.rp/
+runs/
+.scannerwork/
+
+# Database dumps and scratch data
+*.dump
+*.sql
+*.bak
+*.tar
+*.gz
+
+# Raw agent sessions and implementation guides (keep outside Git)
+.tirion/
+.omega/
+.codex/
+*.docx
+*.pdf
+
+# Node.js dependencies and build/test outputs
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# OS / editor noise
+.DS_Store
+Thumbs.db

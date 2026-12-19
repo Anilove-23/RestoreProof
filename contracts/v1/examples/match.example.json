@@ -1,0 +1,18 @@
+{
+  "v": 1,
+  "job": "j01",
+  "op": "check",
+  "status": "MATCH",
+  "evidence": "cand-01/result.json",
+  "attempt": "cand-01",
+  "restoreOk": true,
+  "expected": 1000,
+  "actual": 1000,
+  "missing": [],
+  "extra": [],
+  "changed": [],
+  "referenceHash": "4bab9eb6d92c2e694c172b1ef62e1fd601a9ac00a5c36a0b1622159463f7c1cc",
+  "policyHash": "292b0048aecaadef136ea25e6d23f68a6581120a5a4eb8a293f8b55c9874c711",
+  "dumpHash": "e2f0da603534e9f9030c1103a0b1e5ba4c31db04ec63dfcc5a513a2f3d5a76de",
+  "elapsedMs": 1190
+}

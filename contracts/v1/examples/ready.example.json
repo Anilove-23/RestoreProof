@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "job": "j01",
+  "op": "prepare",
+  "status": "READY",
+  "evidence": "prepare/result.json",
+  "referenceHash": "4bab9eb6d92c2e694c172b1ef62e1fd601a9ac00a5c36a0b1622159463f7c1cc",
+  "elapsedMs": 842
+}

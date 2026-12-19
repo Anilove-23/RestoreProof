@@ -1,0 +1,40 @@
+name: RestoreProof CI
+
+on:
+  push:
+    branches: [main, feature/crew, feature/engine]
+  pull_request:
+    branches: [main]
+
+jobs:
+  crew-checks:
+    name: Crew Typecheck & Unit Tests
+    runs-on: ubuntu-latest
+    if: hashFiles('crew/package-lock.json') != ''
+    defaults:
+      run:
+        working-directory: crew
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.18"
+          cache: npm
+          cache-dependency-path: crew/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+  sonarqube:
+    name: SonarQube Cloud Scan
+    runs-on: ubuntu-latest
+    needs: [crew-checks]
+    if: ${{ secrets.SONAR_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: SonarSource/sonarqube-scan-action@v5
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}

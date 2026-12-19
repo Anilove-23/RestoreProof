@@ -1,0 +1,8 @@
+{
+  "v": 1,
+  "job": "j01",
+  "op": "cleanup",
+  "status": "CLEANED",
+  "evidence": "cleanup/result.json",
+  "elapsedMs": 156
+}

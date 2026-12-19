@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "job": "j01",
+  "op": "check",
+  "status": "ERROR",
+  "evidence": "err-01/result.json",
+  "attempt": "err-01",
+  "code": "RESTORE_FAILED",
+  "message": "pg_restore exited with code 1 while restoring backup archive",
+  "elapsedMs": 412
+}
