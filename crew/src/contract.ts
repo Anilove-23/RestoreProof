@@ -131,6 +131,14 @@ function isStrictlyInsideDir(rootDir: string, candidatePath: string): boolean {
   return true;
 }
 
+function statOrNull(targetPath: string): fs.Stats | null {
+  try {
+    return fs.statSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
 function lstatOrNull(targetPath: string): fs.Stats | null {
   try {
     return fs.lstatSync(targetPath);
@@ -142,7 +150,7 @@ function lstatOrNull(targetPath: string): fs.Stats | null {
 function normalizeForPlatformRealpath(inputPath: string): string {
   const directStat = lstatOrNull(inputPath);
   if (directStat) {
-    if (directStat.isSymbolicLink() && !fs.existsSync(inputPath)) {
+    if (directStat.isSymbolicLink() && !statOrNull(inputPath)) {
       throw new Error(`evidence path is a dangling symlink: ${inputPath}`);
     }
     return fs.realpathSync(inputPath);
@@ -153,8 +161,11 @@ function normalizeForPlatformRealpath(inputPath: string): string {
   while (true) {
     const stat = lstatOrNull(cursor);
     if (stat) {
-      if (stat.isSymbolicLink() && !fs.existsSync(cursor)) {
+      if (stat.isSymbolicLink() && !statOrNull(cursor)) {
         throw new Error(`evidence path traverses a dangling symlink: ${cursor}`);
+      }
+      if (suffixSegments.length > 0 && !stat.isDirectory()) {
+        throw new Error(`evidence path parent is not a directory: ${cursor}`);
       }
       const realBase = fs.realpathSync(cursor);
       return path.resolve(realBase, ...suffixSegments);

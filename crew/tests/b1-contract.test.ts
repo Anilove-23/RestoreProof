@@ -149,6 +149,10 @@ describe("Shared Interface v1 contract examples & invariants", () => {
     expect(resolveEvidencePath(tmpOut, "..result.json")).toBe(
       path.resolve(tmpOut, "..result.json")
     );
+    // Reject paths whose existing parent segment is a regular file, not a directory.
+    const fileAsParent = path.join(tmpOut, "not-a-dir");
+    fs.writeFileSync(fileAsParent, "x", "utf8");
+    expect(() => resolveEvidencePath(tmpOut, "not-a-dir/result.json")).toThrow(/not a directory/);
   });
 
   it("rejects symlinks (including dangling symlinks) inside outDir that escape outDir (when OS permits symlinks)", () => {

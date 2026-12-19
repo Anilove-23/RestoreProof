@@ -145,7 +145,7 @@ function resolveNpmCommand(cliArgs: readonly string[]): { command: string; prefi
   if (process.platform === "win32") {
     // Reject cmd.exe metacharacters before falling back to cmd.exe /d /s /c npm.cmd
     for (const arg of cliArgs) {
-      if (/[&|<>^%\r\n]/.test(arg)) {
+      if (/[&|<>^%!"\r\n]/.test(arg)) {
         throw new Error(`Refusing unsafe cmd.exe argument characters in fallback npm invocation: ${arg}`);
       }
     }
@@ -383,7 +383,20 @@ export class EngineRunner {
           expectedReferenceHash
         );
       }
-      const npmResolved = resolveNpmCommand(cliArgs);
+      let npmResolved: { command: string; prefixArgs: string[] };
+      try {
+        npmResolved = resolveNpmCommand(cliArgs);
+      } catch (err) {
+        return this.syntheticError(
+          op,
+          job,
+          outDirAbs,
+          "UNSAFE_ARGUMENT",
+          err instanceof Error ? err.message : String(err),
+          attempt,
+          expectedReferenceHash
+        );
+      }
       command = npmResolved.command;
       args = [
         ...npmResolved.prefixArgs,

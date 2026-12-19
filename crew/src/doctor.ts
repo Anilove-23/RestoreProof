@@ -43,7 +43,7 @@ function runSyncCheck(command: string, args: readonly string[], timeoutMs = 8000
   stderr: string;
 } {
   const isWinCmd = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(command);
-  if (isWinCmd && [command, ...args].some((part) => /[&|<>^%\r\n]/.test(part))) {
+  if (isWinCmd && [command, ...args].some((part) => /[&|<>^%!"\r\n]/.test(part))) {
     return {
       ok: false,
       stdout: "",
@@ -68,7 +68,7 @@ function runSyncCheck(command: string, args: readonly string[], timeoutMs = 8000
 /**
  * Reads key=value entries from a `.env` file without mutating process.env or logging values.
  */
-function readEnvFile(filePath: string): Record<string, string> {
+export function readEnvFile(filePath: string): Record<string, string> {
   if (!fs.existsSync(filePath)) return {};
   const out: Record<string, string> = {};
   const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
@@ -79,18 +79,20 @@ function readEnvFile(filePath: string): Record<string, string> {
     const eq = withoutExport.indexOf("=");
     if (eq === -1) continue;
     const key = withoutExport.slice(0, eq).trim();
-    let val = withoutExport.slice(eq + 1).trim();
-    if (
-      (val.startsWith('"') && val.endsWith('"')) ||
-      (val.startsWith("'") && val.endsWith("'"))
-    ) {
-      val = val.slice(1, -1);
+    const rawVal = withoutExport.slice(eq + 1).trim();
+    let val: string;
+    if (rawVal.startsWith('"') || rawVal.startsWith("'")) {
+      const quote = rawVal[0]!;
+      const closeIdx = rawVal.indexOf(quote, 1);
+      if (closeIdx !== -1) {
+        val = rawVal.slice(1, closeIdx);
+      } else {
+        val = rawVal;
+      }
     } else {
       // Strip inline comment on unquoted values (whitespace followed by '#')
-      const commentIdx = val.search(/\s+#/);
-      if (commentIdx !== -1) {
-        val = val.slice(0, commentIdx).trim();
-      }
+      const commentIdx = rawVal.search(/\s+#/);
+      val = commentIdx !== -1 ? rawVal.slice(0, commentIdx).trim() : rawVal;
     }
     if (key.length > 0 && val.length > 0) {
       out[key] = val;
