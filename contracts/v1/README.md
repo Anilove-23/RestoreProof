@@ -20,8 +20,13 @@ npm --silent --prefix engine run cli -- cleanup --job <J> --out <ABS_DIR>
 4. `A` (`--attempt`) is a fresh, unique attempt ID per `check` call.
 5. **Stdout**: Write **exactly one** UTF-8 JSON object to `stdout`.
 6. **Stderr**: Send only redacted diagnostics to `stderr` (never secrets or connection strings).
-7. **Evidence Path**: Every result includes `evidence` as a **relative path under `DIR`**. The caller must resolve it strictly inside `DIR` and reject path traversal (`..`) or absolute paths.
+7. **Evidence Path**: Every result includes `evidence` as a **relative path under `DIR`**. The caller must resolve it strictly inside `DIR` and reject path traversal (`..`), backslash traversal, absolute paths, and symlink escapes (including dangling symlinks).
 8. **Hashes**: All SHA-256 hashes (`referenceHash`, `policyHash`, `dumpHash`) must be lowercase 64-character hex strings (`^[a-f0-9]{64}$`).
+9. **`check` Consistency Invariants**:
+   - `missing`, `extra`, and `changed` must be strictly ascending, pairwise disjoint non-negative integer arrays.
+   - Do not truncate `missing` or `extra`; callers verify `expected - missing.length + extra.length === actual`.
+   - `elapsedMs`, when provided, must be a finite non-negative number.
+   - `check` must never modify or delete the original `--policy` file (callers verify SHA-256 before/after).
 
 ## Exit Code & Status Semantics
 

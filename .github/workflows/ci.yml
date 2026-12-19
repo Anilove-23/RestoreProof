@@ -29,7 +29,7 @@ jobs:
     name: SonarQube Cloud Scan
     runs-on: ubuntu-latest
     needs: [crew-checks]
-    if: always() && (needs.crew-checks.result == 'success' || needs.crew-checks.result == 'skipped')
+    if: ${{ !cancelled() && (needs.crew-checks.result == 'success' || needs.crew-checks.result == 'skipped') }}
     env:
       SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
     steps:

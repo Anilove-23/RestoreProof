@@ -121,7 +121,7 @@ export function assertRealEngineTarget(
   }
 }
 
-function resolveNpmCommand(): { command: string; prefixArgs: string[] } {
+function resolveNpmCommand(cliArgs: readonly string[]): { command: string; prefixArgs: string[] } {
   const npmExecPath = process.env.npm_execpath;
   if (
     npmExecPath &&
@@ -143,7 +143,12 @@ function resolveNpmCommand(): { command: string; prefixArgs: string[] } {
   }
 
   if (process.platform === "win32") {
-    // Avoid EINVAL from spawning .cmd directly with shell: false on Node 22+
+    // Reject cmd.exe metacharacters before falling back to cmd.exe /d /s /c npm.cmd
+    for (const arg of cliArgs) {
+      if (/[&|<>^%\r\n]/.test(arg)) {
+        throw new Error(`Refusing unsafe cmd.exe argument characters in fallback npm invocation: ${arg}`);
+      }
+    }
     return { command: process.env.ComSpec ?? "cmd.exe", prefixArgs: ["/d", "/s", "/c", "npm.cmd"] };
   }
   return { command: "npm", prefixArgs: [] };
@@ -239,7 +244,13 @@ export class EngineRunner {
     }
     const outDirAbs = requireAbsolutePath(req.outDir, "outDir");
     const policyAbs = requireAbsolutePath(req.policyFile, "policyFile");
-    if (!fs.existsSync(policyAbs) || !fs.statSync(policyAbs).isFile()) {
+    let isPolicyFile = false;
+    try {
+      isPolicyFile = fs.statSync(policyAbs).isFile();
+    } catch {
+      isPolicyFile = false;
+    }
+    if (!isPolicyFile) {
       return this.syntheticError(
         "check",
         req.job,
@@ -372,7 +383,7 @@ export class EngineRunner {
           expectedReferenceHash
         );
       }
-      const npmResolved = resolveNpmCommand();
+      const npmResolved = resolveNpmCommand(cliArgs);
       command = npmResolved.command;
       args = [
         ...npmResolved.prefixArgs,

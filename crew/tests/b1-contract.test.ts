@@ -151,19 +151,22 @@ describe("Shared Interface v1 contract examples & invariants", () => {
     );
   });
 
-  it("rejects symlinks inside outDir that escape outDir (when OS permits symlinks)", () => {
+  it("rejects symlinks (including dangling symlinks) inside outDir that escape outDir (when OS permits symlinks)", () => {
     const tmpOut = makeTempDir("rp-sym-in-");
     const outsideDir = makeTempDir("rp-sym-out-");
     const outsideFile = path.join(outsideDir, "secret.json");
     fs.writeFileSync(outsideFile, "{}", "utf8");
     const linkPath = path.join(tmpOut, "escape-link.json");
+    const danglingPath = path.join(tmpOut, "dangling-link.json");
     try {
       fs.symlinkSync(outsideFile, linkPath, "file");
+      fs.symlinkSync(path.join(outsideDir, "does-not-exist.json"), danglingPath, "file");
     } catch {
       // Unprivileged Windows accounts may disallow file symlinks without Developer Mode.
       return;
     }
     expect(() => resolveEvidencePath(tmpOut, "escape-link.json")).toThrow(/symlink/);
+    expect(() => resolveEvidencePath(tmpOut, "dangling-link.json")).toThrow(/symlink/);
   });
 
   it("rejects overlapping IDs, inconsistent counts, negative elapsedMs, and invalid job/attempt", () => {
@@ -249,10 +252,11 @@ describe("Shared Interface v1 contract examples & invariants", () => {
     expect(badJob.result.evidence).not.toContain("..");
   });
 
-  it("redacts Authorization Basic, URL query secrets, and JSON secret fields", () => {
+  it("redacts Authorization Basic, URL query secrets, and JSON secret fields without over-redacting prose", () => {
     const raw =
-      'Authorization: Basic dXNlcjpwYXNz postgres://u:p@db/x?password=pw123&token=tok99 {"apiKey":"my-secret-value"}';
+      'Basic checks passed. Authorization: Basic dXNlcjpwYXNz postgres://u:p@db/x?password=pw123&token=tok99 {"apiKey":"my-secret-value"}';
     const clean = redactText(raw);
+    expect(clean).toContain("Basic checks passed.");
     expect(clean).not.toContain("dXNlcjpwYXNz");
     expect(clean).not.toContain("u:p@");
     expect(clean).not.toContain("pw123");

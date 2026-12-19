@@ -131,14 +131,34 @@ function isStrictlyInsideDir(rootDir: string, candidatePath: string): boolean {
   return true;
 }
 
+function lstatOrNull(targetPath: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
 function normalizeForPlatformRealpath(inputPath: string): string {
-  if (fs.existsSync(inputPath)) {
+  const directStat = lstatOrNull(inputPath);
+  if (directStat) {
+    if (directStat.isSymbolicLink() && !fs.existsSync(inputPath)) {
+      throw new Error(`evidence path is a dangling symlink: ${inputPath}`);
+    }
     return fs.realpathSync(inputPath);
   }
   // Walk upward to the closest existing ancestor to catch symlinked parent directories.
   const suffixSegments: string[] = [];
   let cursor = inputPath;
-  while (!fs.existsSync(cursor)) {
+  while (true) {
+    const stat = lstatOrNull(cursor);
+    if (stat) {
+      if (stat.isSymbolicLink() && !fs.existsSync(cursor)) {
+        throw new Error(`evidence path traverses a dangling symlink: ${cursor}`);
+      }
+      const realBase = fs.realpathSync(cursor);
+      return path.resolve(realBase, ...suffixSegments);
+    }
     const parent = path.dirname(cursor);
     if (parent === cursor) {
       return inputPath;
@@ -146,8 +166,6 @@ function normalizeForPlatformRealpath(inputPath: string): string {
     suffixSegments.unshift(path.basename(cursor));
     cursor = parent;
   }
-  const realBase = fs.realpathSync(cursor);
-  return path.resolve(realBase, ...suffixSegments);
 }
 
 /**
@@ -201,7 +219,8 @@ export function redactText(text: string): string {
     .replace(/([?&](?:password|passwd|pwd|token|access_token|api_key|secret)=)[^&\s"']+/gi, "$1***")
     .replace(/\b(ghp|gho|ghu|ghs|ghr|sqp|squ)_[A-Za-z0-9_]{8,}\b/g, "$1_***")
     .replace(/\b(sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,})\b/g, "***REDACTED***")
-    .replace(/((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{6,}/gi, "$1***")
+    .replace(/(Authorization\s*:\s*(?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{6,}/gi, "$1***")
+    .replace(/(\bBearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1***")
     .replace(/((?:SONAR|GITHUB|GH|OPENAI|ANTHROPIC|GEMINI|GOOGLE|API)_[A-Z0-9_]*=)[^\s"']+/g, "$1***")
     .replace(/("(?:api[_-]?key|token|password|secret)"\s*:\s*")[^"]+"/gi, "$1***\"");
 }

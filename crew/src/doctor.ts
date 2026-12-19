@@ -43,6 +43,13 @@ function runSyncCheck(command: string, args: readonly string[], timeoutMs = 8000
   stderr: string;
 } {
   const isWinCmd = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(command);
+  if (isWinCmd && [command, ...args].some((part) => /[&|<>^%\r\n]/.test(part))) {
+    return {
+      ok: false,
+      stdout: "",
+      stderr: "Refusing unsafe cmd.exe argument characters"
+    };
+  }
   const actualCmd = isWinCmd ? (process.env.ComSpec ?? "cmd.exe") : command;
   const actualArgs = isWinCmd ? ["/d", "/s", "/c", command, ...args] : [...args];
   const res = spawnSync(actualCmd, actualArgs, {
@@ -78,6 +85,12 @@ function readEnvFile(filePath: string): Record<string, string> {
       (val.startsWith("'") && val.endsWith("'"))
     ) {
       val = val.slice(1, -1);
+    } else {
+      // Strip inline comment on unquoted values (whitespace followed by '#')
+      const commentIdx = val.search(/\s+#/);
+      if (commentIdx !== -1) {
+        val = val.slice(0, commentIdx).trim();
+      }
     }
     if (key.length > 0 && val.length > 0) {
       out[key] = val;
@@ -325,7 +338,7 @@ export async function runDoctor(repoRoot: string): Promise<DoctorReport> {
             id: "sonar",
             label: "SonarQube Cloud access",
             status: projResp.ok ? "PASS" : "FAIL",
-            detail: `org=${org}, projectKey=${projectKey}, auth_valid=true, project_accessible=${String(projResp.ok)} (HTTP ${projResp.status})`
+            detail: `org=${org}, projectKey=${projectKey}, auth_valid=true, project_visible=${String(projResp.ok)} (HTTP ${projResp.status}; write access verified during scan)`
           });
         }
       }
