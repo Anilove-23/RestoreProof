@@ -1,8 +1,10 @@
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
   isSafeIdentifier,
+  isSha256Hex,
   redactText,
   validateEngineOutcome,
   type EngineOp,
@@ -13,11 +15,13 @@ export interface EngineTargetOverride {
   readonly command: string;
   readonly baseArgs: readonly string[];
   readonly allowFakeEngine: boolean;
+  readonly env?: Readonly<Record<string, string>>;
 }
 
 export interface EngineRunnerOptions {
   readonly repoRoot: string;
   readonly timeoutMs?: number;
+  readonly maxOutputBytes?: number;
   readonly targetOverride?: EngineTargetOverride;
 }
 
@@ -33,7 +37,7 @@ export interface CheckRequest {
   readonly policyFile: string;
   readonly attempt: string;
   readonly outDir: string;
-  readonly expectedReferenceHash?: string;
+  readonly expectedReferenceHash: string;
 }
 
 export interface CleanupRequest {
@@ -42,6 +46,8 @@ export interface CleanupRequest {
 }
 
 const DEFAULT_TIMEOUT_MS = 120_000;
+const DEFAULT_MAX_OUTPUT_BYTES = 10 * 1024 * 1024;
+const KILL_GRACE_MS = 2_000;
 const FAKE_ENV_KEYS = ["RP_ENGINE_MODE", "RESTOREPROOF_FAKE_ENGINE", "RP_FAKE_SCENARIO"] as const;
 
 export class FakeEngineRefusedError extends Error {
@@ -49,6 +55,21 @@ export class FakeEngineRefusedError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "FakeEngineRefusedError";
+  }
+}
+
+function isPathInsideOrEqual(rootDir: string, candidate: string): boolean {
+  const normRoot = process.platform === "win32" ? rootDir.toLowerCase() : rootDir;
+  const normCand = process.platform === "win32" ? candidate.toLowerCase() : candidate;
+  const rel = path.relative(normRoot, normCand);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function tryRealpath(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return p;
   }
 }
 
@@ -64,12 +85,29 @@ export function assertRealEngineTarget(
   }
 
   const crewTestsDir = path.resolve(repoRoot, "crew", "tests");
+  const realCrewTestsDir = tryRealpath(crewTestsDir);
+
   if (targetOverride) {
-    const joined = [targetOverride.command, ...targetOverride.baseArgs].join(" ").toLowerCase();
-    if (joined.includes("fake-engine") || joined.includes(crewTestsDir.toLowerCase())) {
-      throw new FakeEngineRefusedError(
-        "Refusing to execute fake engine target in production runner"
-      );
+    const tokens = [targetOverride.command, ...targetOverride.baseArgs];
+    for (const token of tokens) {
+      const normalized = token.replaceAll("\\", "/").toLowerCase();
+      if (normalized.includes("fake-engine") || normalized.includes("/crew/tests/")) {
+        throw new FakeEngineRefusedError(
+          "Refusing to execute fake engine target in production runner"
+        );
+      }
+      if (token.length > 0 && !token.startsWith("-")) {
+        const resolved = path.resolve(repoRoot, token);
+        const realResolved = tryRealpath(resolved);
+        if (
+          isPathInsideOrEqual(crewTestsDir, resolved) ||
+          isPathInsideOrEqual(realCrewTestsDir, realResolved)
+        ) {
+          throw new FakeEngineRefusedError(
+            "Refusing to execute target inside crew/tests in production runner"
+          );
+        }
+      }
     }
   }
 
@@ -84,6 +122,15 @@ export function assertRealEngineTarget(
 }
 
 function resolveNpmCommand(): { command: string; prefixArgs: string[] } {
+  const npmExecPath = process.env.npm_execpath;
+  if (
+    npmExecPath &&
+    /\.(?:c|m)?js$/i.test(npmExecPath) &&
+    fs.existsSync(npmExecPath)
+  ) {
+    return { command: process.execPath, prefixArgs: [npmExecPath] };
+  }
+
   const bundledNpmCli = path.resolve(
     path.dirname(process.execPath),
     "node_modules",
@@ -94,7 +141,12 @@ function resolveNpmCommand(): { command: string; prefixArgs: string[] } {
   if (fs.existsSync(bundledNpmCli)) {
     return { command: process.execPath, prefixArgs: [bundledNpmCli] };
   }
-  return { command: process.platform === "win32" ? "npm.cmd" : "npm", prefixArgs: [] };
+
+  if (process.platform === "win32") {
+    // Avoid EINVAL from spawning .cmd directly with shell: false on Node 22+
+    return { command: process.env.ComSpec ?? "cmd.exe", prefixArgs: ["/d", "/s", "/c", "npm.cmd"] };
+  }
+  return { command: "npm", prefixArgs: [] };
 }
 
 function requireAbsolutePath(inputPath: string, label: string): string {
@@ -104,14 +156,43 @@ function requireAbsolutePath(inputPath: string, label: string): string {
   return path.resolve(inputPath);
 }
 
+function sha256File(filePath: string): string {
+  const data = fs.readFileSync(filePath);
+  return crypto.createHash("sha256").update(data).digest("hex");
+}
+
+function killProcessTree(pid: number | undefined, directKill: () => void): void {
+  if (pid === undefined) {
+    directKill();
+    return;
+  }
+  if (process.platform === "win32") {
+    const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+      shell: false,
+      windowsHide: true,
+      stdio: "ignore"
+    });
+    killer.on("error", () => directKill());
+    killer.unref();
+    return;
+  }
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    directKill();
+  }
+}
+
 export class EngineRunner {
   private readonly repoRoot: string;
   private readonly timeoutMs: number;
+  private readonly maxOutputBytes: number;
   private readonly targetOverride: EngineTargetOverride | undefined;
 
   constructor(options: EngineRunnerOptions) {
     this.repoRoot = path.resolve(options.repoRoot);
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
     this.targetOverride = options.targetOverride;
     assertRealEngineTarget(this.repoRoot, this.targetOverride);
   }
@@ -119,6 +200,12 @@ export class EngineRunner {
   async prepare(req: PrepareRequest): Promise<ValidatedEngineOutcome> {
     if (!isSafeIdentifier(req.job)) {
       throw new Error(`Invalid job identifier: ${req.job}`);
+    }
+    if (!Number.isSafeInteger(req.seed)) {
+      throw new Error(`seed must be a safe integer, got: ${String(req.seed)}`);
+    }
+    if (!Number.isSafeInteger(req.rows) || req.rows <= 0) {
+      throw new Error(`rows must be a positive safe integer, got: ${String(req.rows)}`);
     }
     const outDirAbs = requireAbsolutePath(req.outDir, "outDir");
     fs.mkdirSync(outDirAbs, { recursive: true });
@@ -147,10 +234,27 @@ export class EngineRunner {
     if (!isSafeIdentifier(req.attempt)) {
       throw new Error(`Invalid attempt identifier: ${req.attempt}`);
     }
+    if (!isSha256Hex(req.expectedReferenceHash)) {
+      throw new Error("expectedReferenceHash must be a 64-character lowercase SHA-256 hex digest");
+    }
     const outDirAbs = requireAbsolutePath(req.outDir, "outDir");
     const policyAbs = requireAbsolutePath(req.policyFile, "policyFile");
+    if (!fs.existsSync(policyAbs) || !fs.statSync(policyAbs).isFile()) {
+      return this.syntheticError(
+        "check",
+        req.job,
+        outDirAbs,
+        "POLICY_MISSING",
+        `policy file not found: ${policyAbs}`,
+        req.attempt,
+        req.expectedReferenceHash
+      );
+    }
+
+    const policyHashBefore = sha256File(policyAbs);
     fs.mkdirSync(outDirAbs, { recursive: true });
-    return this.execute(
+
+    const outcome = await this.execute(
       "check",
       req.job,
       outDirAbs,
@@ -168,6 +272,29 @@ export class EngineRunner {
       req.attempt,
       req.expectedReferenceHash
     );
+
+    // Spec invariant: a check may never alter the original policy file.
+    let policyMutated = false;
+    try {
+      const policyHashAfter = sha256File(policyAbs);
+      policyMutated = policyHashAfter !== policyHashBefore;
+    } catch {
+      policyMutated = true;
+    }
+    if (policyMutated) {
+      return this.syntheticError(
+        "check",
+        req.job,
+        outDirAbs,
+        "POLICY_MUTATED",
+        "engine check modified or deleted the original policy file",
+        req.attempt,
+        req.expectedReferenceHash,
+        outcome.stderrRedacted
+      );
+    }
+
+    return outcome;
   }
 
   async cleanup(req: CleanupRequest): Promise<ValidatedEngineOutcome> {
@@ -182,6 +309,38 @@ export class EngineRunner {
       outDirAbs,
       ["cleanup", "--job", req.job, "--out", outDirAbs]
     );
+  }
+
+  private syntheticError(
+    op: EngineOp,
+    job: string,
+    outDirAbs: string,
+    code: string,
+    message: string,
+    attempt?: string,
+    expectedReferenceHash?: string,
+    stderr = ""
+  ): ValidatedEngineOutcome {
+    return validateEngineOutcome({
+      op,
+      job,
+      ...(attempt !== undefined ? { attempt } : {}),
+      ...(expectedReferenceHash !== undefined ? { expectedReferenceHash } : {}),
+      outDirAbs,
+      exitCode: 20,
+      signal: null,
+      stdout: JSON.stringify({
+        v: 1,
+        job,
+        op,
+        status: "ERROR",
+        evidence: `${attempt ?? op}/error.json`,
+        ...(op === "check" && attempt !== undefined ? { attempt } : {}),
+        code,
+        message: redactText(message)
+      }),
+      stderr
+    });
   }
 
   private async execute(
@@ -203,26 +362,15 @@ export class EngineRunner {
     } else {
       const engineDir = path.resolve(this.repoRoot, "engine");
       if (!fs.existsSync(path.join(engineDir, "package.json"))) {
-        return validateEngineOutcome({
+        return this.syntheticError(
           op,
           job,
-          ...(attempt !== undefined ? { attempt } : {}),
-          ...(expectedReferenceHash !== undefined ? { expectedReferenceHash } : {}),
           outDirAbs,
-          exitCode: 20,
-          signal: null,
-          stdout: JSON.stringify({
-            v: 1,
-            job,
-            op,
-            status: "ERROR",
-            evidence: `${attempt ?? op}/error.json`,
-            ...(attempt !== undefined ? { attempt } : {}),
-            code: "ENGINE_MISSING",
-            message: `engine/package.json not found at ${engineDir}`
-          }),
-          stderr: ""
-        });
+          "ENGINE_MISSING",
+          `engine/package.json not found at ${engineDir}`,
+          attempt,
+          expectedReferenceHash
+        );
       }
       const npmResolved = resolveNpmCommand();
       command = npmResolved.command;
@@ -238,60 +386,134 @@ export class EngineRunner {
       ];
     }
 
+    const childEnv =
+      this.targetOverride?.allowFakeEngine && this.targetOverride.env
+        ? { ...process.env, ...this.targetOverride.env }
+        : process.env;
+
     return new Promise<ValidatedEngineOutcome>((resolve) => {
       const child = spawn(command, args, {
         cwd: this.repoRoot,
+        env: childEnv,
         shell: false,
         windowsHide: true,
+        detached: process.platform !== "win32",
         stdio: ["ignore", "pipe", "pipe"]
       });
 
       const stdoutChunks: Buffer[] = [];
       const stderrChunks: Buffer[] = [];
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
+      let outputExceeded = false;
       let timedOut = false;
       let settled = false;
+      let graceTimer: NodeJS.Timeout | undefined;
 
-      const timer = setTimeout(() => {
-        timedOut = true;
-        child.kill("SIGKILL");
-      }, this.timeoutMs);
-
-      child.stdout.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
-      child.stderr.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
-
-      child.on("error", (err) => {
+      const finish = (outcome: ValidatedEngineOutcome): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        resolve(
-          validateEngineOutcome({
+        if (graceTimer) clearTimeout(graceTimer);
+        resolve(outcome);
+      };
+
+      const terminateAndSettle = (reason: "timeout" | "overflow"): void => {
+        if (reason === "timeout") {
+          timedOut = true;
+        } else {
+          outputExceeded = true;
+        }
+        killProcessTree(child.pid, () => child.kill("SIGKILL"));
+        if (!graceTimer) {
+          graceTimer = setTimeout(() => {
+            if (outputExceeded) {
+              finish(
+                this.syntheticError(
+                  op,
+                  job,
+                  outDirAbs,
+                  "OUTPUT_LIMIT_EXCEEDED",
+                  `engine ${op} exceeded maximum output buffer (${this.maxOutputBytes} bytes)`,
+                  attempt,
+                  expectedReferenceHash,
+                  Buffer.concat(stderrChunks).toString("utf8")
+                )
+              );
+              return;
+            }
+            finish(
+              validateEngineOutcome({
+                op,
+                job,
+                ...(attempt !== undefined ? { attempt } : {}),
+                ...(expectedReferenceHash !== undefined ? { expectedReferenceHash } : {}),
+                outDirAbs,
+                exitCode: null,
+                signal: "SIGKILL",
+                timedOut: true,
+                stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+                stderr: Buffer.concat(stderrChunks).toString("utf8")
+              })
+            );
+          }, KILL_GRACE_MS);
+        }
+      };
+
+      const timer = setTimeout(() => terminateAndSettle("timeout"), this.timeoutMs);
+
+      child.stdout.on("data", (chunk: Buffer) => {
+        if (outputExceeded) return;
+        stdoutBytes += chunk.length;
+        if (stdoutBytes > this.maxOutputBytes) {
+          terminateAndSettle("overflow");
+          return;
+        }
+        stdoutChunks.push(chunk);
+      });
+
+      child.stderr.on("data", (chunk: Buffer) => {
+        if (outputExceeded) return;
+        stderrBytes += chunk.length;
+        if (stderrBytes > this.maxOutputBytes) {
+          terminateAndSettle("overflow");
+          return;
+        }
+        stderrChunks.push(chunk);
+      });
+
+      child.on("error", (err) => {
+        finish(
+          this.syntheticError(
             op,
             job,
-            ...(attempt !== undefined ? { attempt } : {}),
-            ...(expectedReferenceHash !== undefined ? { expectedReferenceHash } : {}),
             outDirAbs,
-            exitCode: 20,
-            signal: null,
-            stdout: JSON.stringify({
-              v: 1,
-              job,
-              op,
-              status: "ERROR",
-              evidence: `${attempt ?? op}/error.json`,
-              ...(attempt !== undefined ? { attempt } : {}),
-              code: "SPAWN_FAILED",
-              message: redactText(err.message)
-            }),
-            stderr: Buffer.concat(stderrChunks).toString("utf8")
-          })
+            "SPAWN_FAILED",
+            err.message,
+            attempt,
+            expectedReferenceHash,
+            Buffer.concat(stderrChunks).toString("utf8")
+          )
         );
       });
 
       child.on("close", (exitCode, signal) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(
+        if (outputExceeded) {
+          finish(
+            this.syntheticError(
+              op,
+              job,
+              outDirAbs,
+              "OUTPUT_LIMIT_EXCEEDED",
+              `engine ${op} exceeded maximum output buffer (${this.maxOutputBytes} bytes)`,
+              attempt,
+              expectedReferenceHash,
+              Buffer.concat(stderrChunks).toString("utf8")
+            )
+          );
+          return;
+        }
+        finish(
           validateEngineOutcome({
             op,
             job,

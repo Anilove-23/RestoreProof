@@ -30,7 +30,8 @@ Status legend: `PASS` | `FAIL` | `BLOCKED` | `IN_PROGRESS` | `TODO`
 | B1.2 | Implement child-process engine runner (`crew/src/engine-runner.ts`) | `PASS` | `npm --prefix crew test` | Argument array (`shell: false`), repo-root cwd, absolute paths, honors exit 10, refuses fake engine in real mode |
 | B1.3 | Implement `crew/tests/fake-engine.ts` (`TEST ONLY` logs) + failure modes | `PASS` | `npm --prefix crew test` | `READY`, `MISMATCH`, `MATCH`, `ERROR`, `CLEANED`, malformed/multi JSON, timeout, wrong-job/attempt, traversal, bad/unknown exit, stale hash, unsorted IDs |
 | B1.4 | Implement `doctor` command in `crew/src/cli.ts` | `PASS` | `npm --prefix crew run cli -- doctor` | Executed cleanly; accurately reported `PASS`, `WARN`, `FAIL`, and `BLOCKED` without exposing secrets |
-| B1.5 | Run full `crew/` typecheck and Vitest suite | `PASS` | `npm --prefix crew run typecheck && npm --prefix crew test` | `tsc --noEmit` exit 0; Vitest 2 test files / 7 tests passed |
+| B1.5 | Run full `crew/` typecheck and Vitest suite | `PASS` | `npm --prefix crew run typecheck && npm --prefix crew test` | `tsc --noEmit` exit 0; Vitest 2 test files / 10 tests passed (post-audit hardening) |
+| B1.6 | Audit & harden CI YAML, `.gitignore`, `sonar-project.properties`, `contract.ts`, `engine-runner.ts`, `doctor.ts`, `cli.ts`, `fake-engine.ts` | `PASS` | `npm --prefix crew test` | Fixed job-level `secrets` CI bug, removed global `*.sql` ignore, added `.gitattributes`, Windows `.cmd` & process-tree timeout kills, output cap, policy immutability hash check, symlink/backslash/disjointness/count invariants, redaction, `.env` parsing in `doctor` |
 
 ---
 

@@ -13,7 +13,12 @@ function getArg(args: readonly string[], flag: string): string | undefined {
 }
 
 function writeEvidence(outDir: string, relPath: string, payload: unknown): void {
-  const full = path.resolve(outDir, relPath);
+  const root = path.resolve(outDir);
+  const full = path.resolve(root, relPath);
+  const rel = path.relative(root, full);
+  if (rel.length === 0 || rel === "." || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new Error(`[TEST ONLY] fake-engine refused write outside outDir: ${relPath}`);
+  }
   fs.mkdirSync(path.dirname(full), { recursive: true });
   fs.writeFileSync(full, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
 }
@@ -25,14 +30,22 @@ async function main(): Promise<void> {
   const outDir = getArg(args, "--out") ?? process.cwd();
   const attempt = getArg(args, "--attempt") ?? "attempt-0";
   const policyPath = getArg(args, "--policy");
-  const rows = Number(getArg(args, "--rows") ?? "1000");
-  const seed = Number(getArg(args, "--seed") ?? "42");
+  const rowsRaw = Number(getArg(args, "--rows") ?? "1000");
+  const seedRaw = Number(getArg(args, "--seed") ?? "42");
+  const rows = Number.isSafeInteger(rowsRaw) && rowsRaw > 0 ? rowsRaw : 1000;
+  const seed = Number.isSafeInteger(seedRaw) ? seedRaw : 42;
   const scenario = process.env.RP_FAKE_SCENARIO ?? "normal";
 
   process.stderr.write(`[TEST ONLY] fake-engine op=${op} job=${job} scenario=${scenario}\n`);
 
   if (scenario === "timeout") {
-    await new Promise((resolve) => setTimeout(resolve, 5000));
+    await new Promise((resolve) => setTimeout(resolve, 10_000));
+    process.exit(143);
+  }
+
+  if (scenario === "flood-stdout") {
+    process.stdout.write("x".repeat(200_000));
+    process.exit(0);
   }
 
   if (scenario === "malformed-json") {
@@ -45,8 +58,8 @@ async function main(): Promise<void> {
       v: 1,
       job,
       op,
-      status: "READY",
-      evidence: "prepare/result.json",
+      status: op === "check" ? "MATCH" : op === "cleanup" ? "CLEANED" : "READY",
+      evidence: `${op === "check" ? attempt : op}/result.json`,
       referenceHash: sha256(`ref:${job}:${seed}:${rows}`)
     };
     process.stdout.write(`${JSON.stringify(obj)}\n${JSON.stringify(obj)}\n`);
@@ -115,6 +128,10 @@ async function main(): Promise<void> {
   }
 
   if (op === "check") {
+    if (scenario === "mutate-policy" && policyPath && fs.existsSync(policyPath)) {
+      fs.appendFileSync(policyPath, "// mutated by test\n", "utf8");
+    }
+
     const policyText = policyPath && fs.existsSync(policyPath)
       ? fs.readFileSync(policyPath, "utf8")
       : "";
@@ -137,13 +154,20 @@ async function main(): Promise<void> {
         message: "[TEST ONLY] public.scratch exclusion missing",
         elapsedMs: 10
       };
-      writeEvidence(outDir, rel, errPayload);
+      if (scenario !== "path-traversal") {
+        writeEvidence(outDir, rel, errPayload);
+      }
       process.stdout.write(`${JSON.stringify(errPayload)}\n`);
       process.exit(20);
     }
 
     if (hasOrdersRecent) {
-      const missingIds = scenario === "unsorted-ids" ? [1000, 998, 999] : [998, 999, 1000];
+      const missingIds =
+        scenario === "unsorted-ids"
+          ? [1000, 998, 999]
+          : scenario === "inconsistent-counts"
+            ? []
+            : [998, 999, 1000];
       const mismatchPayload = {
         v: 1,
         job: outJob,
@@ -194,8 +218,9 @@ async function main(): Promise<void> {
     process.exit(0);
   }
 
+  process.stderr.write(`[TEST ONLY] unknown op=${op}\n`);
   process.stdout.write(
-    `${JSON.stringify({ v: 1, job, op: "prepare", status: "ERROR", evidence: "unknown/error.json", code: "UNKNOWN_OP", message: `Unknown op ${op}` })}\n`
+    `${JSON.stringify({ v: 1, job, op: op || "prepare", status: "ERROR", evidence: "unknown/error.json", code: "UNKNOWN_OP", message: `Unknown op ${op}` })}\n`
   );
   process.exit(20);
 }

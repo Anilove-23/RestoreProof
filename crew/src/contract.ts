@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 
 export const CONTRACT_VERSION = 1 as const;
@@ -119,22 +120,75 @@ export function isSortedNumericIds(value: unknown): value is number[] {
   return true;
 }
 
+function isStrictlyInsideDir(rootDir: string, candidatePath: string): boolean {
+  const rel = path.relative(rootDir, candidatePath);
+  if (rel.length === 0 || rel === "." || rel === "..") {
+    return false;
+  }
+  if (rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return false;
+  }
+  return true;
+}
+
+function normalizeForPlatformRealpath(inputPath: string): string {
+  if (fs.existsSync(inputPath)) {
+    return fs.realpathSync(inputPath);
+  }
+  // Walk upward to the closest existing ancestor to catch symlinked parent directories.
+  const suffixSegments: string[] = [];
+  let cursor = inputPath;
+  while (!fs.existsSync(cursor)) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      return inputPath;
+    }
+    suffixSegments.unshift(path.basename(cursor));
+    cursor = parent;
+  }
+  const realBase = fs.realpathSync(cursor);
+  return path.resolve(realBase, ...suffixSegments);
+}
+
 /**
- * Resolves a relative evidence path strictly under `outDirAbs`, rejecting traversal or absolute paths.
+ * Resolves a relative evidence path strictly under `outDirAbs`, rejecting traversal,
+ * absolute paths (POSIX or Windows), backslash separators on POSIX, and symlink escapes.
  */
 export function resolveEvidencePath(outDirAbs: string, relativeEvidencePath: unknown): string {
   if (typeof relativeEvidencePath !== "string" || relativeEvidencePath.trim().length === 0) {
     throw new Error("evidence must be a non-empty relative path");
   }
-  if (path.isAbsolute(relativeEvidencePath) || /^[a-zA-Z]:/.test(relativeEvidencePath)) {
+  if (relativeEvidencePath.includes("\0")) {
+    throw new Error("evidence path must not contain NUL bytes");
+  }
+  if (
+    path.isAbsolute(relativeEvidencePath) ||
+    /^[a-zA-Z]:/.test(relativeEvidencePath) ||
+    relativeEvidencePath.startsWith("/") ||
+    relativeEvidencePath.startsWith("\\")
+  ) {
     throw new Error(`evidence path must be relative, received: ${relativeEvidencePath}`);
   }
+
+  // Normalize Windows separators so `..\escape.json` is rejected on POSIX as well as Windows.
+  const posixNormalized = relativeEvidencePath.replaceAll("\\", "/");
+  const segments = posixNormalized.split("/");
+  if (segments.some((seg) => seg === "..")) {
+    throw new Error(`evidence path must not contain traversal segments: ${relativeEvidencePath}`);
+  }
+
   const normalizedOutDir = path.resolve(outDirAbs);
-  const candidate = path.resolve(normalizedOutDir, relativeEvidencePath);
-  const rel = path.relative(normalizedOutDir, candidate);
-  if (rel.length === 0 || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) {
+  const candidate = path.resolve(normalizedOutDir, ...segments.filter((s) => s.length > 0));
+  if (!isStrictlyInsideDir(normalizedOutDir, candidate)) {
     throw new Error(`evidence path escapes output directory: ${relativeEvidencePath}`);
   }
+
+  const realOutDir = normalizeForPlatformRealpath(normalizedOutDir);
+  const realCandidate = normalizeForPlatformRealpath(candidate);
+  if (!isStrictlyInsideDir(realOutDir, realCandidate)) {
+    throw new Error(`evidence path escapes output directory via symlink: ${relativeEvidencePath}`);
+  }
+
   return candidate;
 }
 
@@ -144,10 +198,12 @@ export function resolveEvidencePath(outDirAbs: string, relativeEvidencePath: unk
 export function redactText(text: string): string {
   return text
     .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^:\s/@]+):([^@\s/]+)@/g, "$1***:***@")
+    .replace(/([?&](?:password|passwd|pwd|token|access_token|api_key|secret)=)[^&\s"']+/gi, "$1***")
     .replace(/\b(ghp|gho|ghu|ghs|ghr|sqp|squ)_[A-Za-z0-9_]{8,}\b/g, "$1_***")
     .replace(/\b(sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,})\b/g, "***REDACTED***")
-    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1***")
-    .replace(/((?:SONAR|GITHUB|GH|OPENAI|ANTHROPIC|GEMINI|API)_[A-Z0-9_]*=)[^\s"']+/g, "$1***");
+    .replace(/((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{6,}/gi, "$1***")
+    .replace(/((?:SONAR|GITHUB|GH|OPENAI|ANTHROPIC|GEMINI|GOOGLE|API)_[A-Z0-9_]*=)[^\s"']+/g, "$1***")
+    .replace(/("(?:api[_-]?key|token|password|secret)"\s*:\s*")[^"]+"/gi, "$1***\"");
 }
 
 /**
@@ -162,12 +218,18 @@ export function parseSingleJsonObject(stdout: string): Record<string, unknown> {
   try {
     parsed = JSON.parse(trimmed);
   } catch (err) {
-    throw new Error(`engine stdout was not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
+    throw new Error(
+      `engine stdout was not valid JSON: ${redactText(err instanceof Error ? err.message : String(err))}`
+    );
   }
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("engine stdout must be a single JSON object");
   }
   return parsed as Record<string, unknown>;
+}
+
+function isValidElapsedMs(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
 function makeSyntheticError(
@@ -177,16 +239,24 @@ function makeSyntheticError(
   message: string,
   attempt?: string
 ): ErrorResult {
+  const safeJobSeg = isSafeIdentifier(job) ? job : "invalid-job";
+  const safeAttemptSeg = attempt !== undefined && isSafeIdentifier(attempt) ? attempt : undefined;
+  const folder = safeAttemptSeg ?? op;
   const base: ErrorResult = {
     v: 1,
-    job,
+    job: safeJobSeg,
     op,
     status: "ERROR",
-    evidence: `${attempt ?? op}/error.json`,
+    evidence: `${folder}/error.json`,
     code,
     message: redactText(message)
   };
-  return attempt !== undefined ? { ...base, attempt } : base;
+  return safeAttemptSeg !== undefined ? { ...base, attempt: safeAttemptSeg } : base;
+}
+
+function hasOverlap(a: readonly number[], b: readonly number[]): boolean {
+  const setA = new Set(a);
+  return b.some((id) => setA.has(id));
 }
 
 function validateCheckFields(
@@ -211,14 +281,35 @@ function validateCheckFields(
   if (!isSortedNumericIds(obj.changed)) {
     return { valid: false, reason: "changed must be a sorted ascending integer array" };
   }
+  if (
+    hasOverlap(obj.missing, obj.extra) ||
+    hasOverlap(obj.missing, obj.changed) ||
+    hasOverlap(obj.extra, obj.changed)
+  ) {
+    return { valid: false, reason: "missing, extra, and changed ID arrays must be pairwise disjoint" };
+  }
+  if (obj.expected - obj.missing.length + obj.extra.length !== obj.actual) {
+    return {
+      valid: false,
+      reason: `count mismatch: expected (${obj.expected}) - missing (${obj.missing.length}) + extra (${obj.extra.length}) !== actual (${obj.actual})`
+    };
+  }
   if (!isSha256Hex(obj.referenceHash) || !isSha256Hex(obj.policyHash) || !isSha256Hex(obj.dumpHash)) {
     return { valid: false, reason: "referenceHash, policyHash, and dumpHash must be 64-char sha256 hex" };
   }
-  if (expectedRefHash !== undefined && obj.referenceHash !== expectedRefHash) {
-    return { valid: false, reason: "referenceHash does not match frozen prepare referenceHash" };
+  if (expectedRefHash !== undefined) {
+    if (!isSha256Hex(expectedRefHash)) {
+      return { valid: false, reason: "expectedReferenceHash must be 64-char sha256 hex" };
+    }
+    if (obj.referenceHash !== expectedRefHash) {
+      return { valid: false, reason: "referenceHash does not match frozen prepare referenceHash" };
+    }
   }
-  if (typeof obj.attempt !== "string" || !isSafeIdentifier(obj.attempt)) {
+  if (!isSafeIdentifier(obj.attempt)) {
     return { valid: false, reason: "attempt must be a valid identifier" };
+  }
+  if (obj.elapsedMs !== undefined && !isValidElapsedMs(obj.elapsedMs)) {
+    return { valid: false, reason: "elapsedMs must be a finite non-negative number" };
   }
 
   const base = {
@@ -236,7 +327,7 @@ function validateCheckFields(
     referenceHash: obj.referenceHash,
     policyHash: obj.policyHash,
     dumpHash: obj.dumpHash,
-    ...(typeof obj.elapsedMs === "number" ? { elapsedMs: obj.elapsedMs } : {})
+    ...(obj.elapsedMs !== undefined ? { elapsedMs: obj.elapsedMs } : {})
   };
   return { valid: true, data: base };
 }
@@ -269,6 +360,12 @@ export function validateEngineOutcome(params: ValidateEngineParams): ValidatedEn
     stderrRedacted
   });
 
+  if (!isSafeIdentifier(params.job)) {
+    return fail("INVALID_INPUT", `invalid job identifier: ${params.job}`);
+  }
+  if (params.attempt !== undefined && !isSafeIdentifier(params.attempt)) {
+    return fail("INVALID_INPUT", `invalid attempt identifier: ${params.attempt}`);
+  }
   if (params.timedOut) {
     return fail("TIMEOUT", `engine ${params.op} exceeded execution timeout`);
   }
@@ -298,6 +395,9 @@ export function validateEngineOutcome(params: ValidateEngineParams): ValidatedEn
   if (params.attempt !== undefined && obj.attempt !== params.attempt) {
     return fail("ATTEMPT_MISMATCH", `expected attempt=${params.attempt}, got ${String(obj.attempt)}`);
   }
+  if (obj.elapsedMs !== undefined && !isValidElapsedMs(obj.elapsedMs)) {
+    return fail("CONTRACT_VIOLATION", "elapsedMs must be a finite non-negative number");
+  }
 
   let resolvedEvidencePath: string;
   try {
@@ -306,9 +406,7 @@ export function validateEngineOutcome(params: ValidateEngineParams): ValidatedEn
     return fail("EVIDENCE_PATH_INVALID", err instanceof Error ? err.message : String(err));
   }
 
-  const elapsedPart = typeof obj.elapsedMs === "number" && Number.isFinite(obj.elapsedMs)
-    ? { elapsedMs: obj.elapsedMs }
-    : {};
+  const elapsedPart = obj.elapsedMs !== undefined ? { elapsedMs: obj.elapsedMs as number } : {};
 
   if (params.exitCode === 20 || obj.status === "ERROR") {
     if (params.exitCode !== 20) {
@@ -320,6 +418,13 @@ export function validateEngineOutcome(params: ValidateEngineParams): ValidatedEn
     if (typeof obj.code !== "string" || obj.code.trim().length === 0 || typeof obj.message !== "string") {
       return fail("CONTRACT_VIOLATION", "ERROR result requires non-empty code and string message");
     }
+    const errAttemptPart =
+      params.op === "check" && obj.attempt !== undefined && isSafeIdentifier(obj.attempt)
+        ? { attempt: obj.attempt }
+        : {};
+    if (params.op === "check" && obj.attempt !== undefined && !isSafeIdentifier(obj.attempt)) {
+      return fail("CONTRACT_VIOLATION", "ERROR result attempt must be a valid identifier");
+    }
     const errResult: ErrorResult = {
       v: 1,
       job: params.job,
@@ -328,7 +433,7 @@ export function validateEngineOutcome(params: ValidateEngineParams): ValidatedEn
       evidence: obj.evidence as string,
       code: obj.code,
       message: redactText(obj.message),
-      ...(typeof obj.attempt === "string" ? { attempt: obj.attempt } : {}),
+      ...errAttemptPart,
       ...elapsedPart
     };
     return {

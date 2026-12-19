@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { redactText } from "./contract.js";
 
 export type CheckStatus = "PASS" | "WARN" | "FAIL" | "BLOCKED";
 
@@ -19,7 +20,7 @@ export interface DoctorReport {
 }
 
 function parseSemver(version: string): { major: number; minor: number; patch: number } | null {
-  const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(version.trim());
+  const m = /^v?(\d+)\.(\d+)\.(\d+)(?:\+.*)?$/.exec(version.trim());
   if (!m) return null;
   return {
     major: Number(m[1]),
@@ -41,7 +42,10 @@ function runSyncCheck(command: string, args: readonly string[], timeoutMs = 8000
   stdout: string;
   stderr: string;
 } {
-  const res = spawnSync(command, args, {
+  const isWinCmd = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(command);
+  const actualCmd = isWinCmd ? (process.env.ComSpec ?? "cmd.exe") : command;
+  const actualArgs = isWinCmd ? ["/d", "/s", "/c", command, ...args] : [...args];
+  const res = spawnSync(actualCmd, actualArgs, {
     encoding: "utf8",
     timeout: timeoutMs,
     windowsHide: true,
@@ -50,13 +54,36 @@ function runSyncCheck(command: string, args: readonly string[], timeoutMs = 8000
   return {
     ok: res.status === 0 && !res.error,
     stdout: (res.stdout ?? "").trim(),
-    stderr: (res.stderr ?? "").trim()
+    stderr: (res.stderr ?? (res.error ? res.error.message : "")).trim()
   };
 }
 
-function hasEnv(name: string): boolean {
-  const val = process.env[name];
-  return typeof val === "string" && val.trim().length > 0;
+/**
+ * Reads key=value entries from a `.env` file without mutating process.env or logging values.
+ */
+function readEnvFile(filePath: string): Record<string, string> {
+  if (!fs.existsSync(filePath)) return {};
+  const out: Record<string, string> = {};
+  const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const withoutExport = trimmed.startsWith("export ") ? trimmed.slice(7).trim() : trimmed;
+    const eq = withoutExport.indexOf("=");
+    if (eq === -1) continue;
+    const key = withoutExport.slice(0, eq).trim();
+    let val = withoutExport.slice(eq + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    ) {
+      val = val.slice(1, -1);
+    }
+    if (key.length > 0 && val.length > 0) {
+      out[key] = val;
+    }
+  }
+  return out;
 }
 
 function parseSonarProperties(filePath: string): Record<string, string> {
@@ -75,8 +102,23 @@ function parseSonarProperties(filePath: string): Record<string, string> {
   return out;
 }
 
+function getEffectiveEnv(name: string, envFile: Record<string, string>): string | undefined {
+  const procVal = process.env[name];
+  if (typeof procVal === "string" && procVal.trim().length > 0) {
+    return procVal.trim();
+  }
+  const fileVal = envFile[name];
+  if (typeof fileVal === "string" && fileVal.trim().length > 0) {
+    return fileVal.trim();
+  }
+  return undefined;
+}
+
 export async function runDoctor(repoRoot: string): Promise<DoctorReport> {
   const rootAbs = path.resolve(repoRoot);
+  const envFilePath = path.join(rootAbs, ".env");
+  const envFileExists = fs.existsSync(envFilePath);
+  const envFile = readEnvFile(envFilePath);
   const checks: DoctorCheckResult[] = [];
 
   // 1. Node.js version >= 22.18.0
@@ -95,7 +137,6 @@ export async function runDoctor(repoRoot: string): Promise<DoctorReport> {
     const pkgPath = path.join(rootAbs, "crew", "package.json");
     const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as {
       dependencies?: Record<string, string>;
-      devDependencies?: Record<string, string>;
     };
     const sdkMod = await import("@future-agi/omega-sdk");
     const coreMod = await import("@future-agi/omega-core");
@@ -132,27 +173,26 @@ export async function runDoctor(repoRoot: string): Promise<DoctorReport> {
     });
   } else {
     const dockerInfo = runSyncCheck("docker", ["info", "--format", "{{.ServerVersion}}"]);
+    const reason = redactText(dockerInfo.stderr || "daemon unreachable").split(/\r?\n/)[0] ?? "daemon unreachable";
     checks.push({
       id: "docker",
       label: "Docker Engine",
       status: dockerInfo.ok ? "PASS" : "BLOCKED",
       detail: dockerInfo.ok
         ? `${dockerVer.stdout} (daemon ${dockerInfo.stdout})`
-        : `${dockerVer.stdout} installed, but Docker daemon is not running`
+        : `${dockerVer.stdout} installed, but docker info failed: ${reason}`
     });
   }
 
-  // 4. Authorized directories
+  // 4. Authorized directories (read-only check; never creates .rp as a side effect)
   const crewDirOk = fs.existsSync(path.join(rootAbs, "crew", "package.json"));
   const contractsOk = fs.existsSync(path.join(rootAbs, "contracts", "v1", "README.md"));
   const enginePresent = fs.existsSync(path.join(rootAbs, "engine", "package.json"));
+  const rpDir = path.join(rootAbs, ".rp");
   let rpWritable = false;
   try {
-    const rpTestDir = path.join(rootAbs, ".rp");
-    fs.mkdirSync(rpTestDir, { recursive: true });
-    const probe = path.join(rpTestDir, ".doctor-write-probe");
-    fs.writeFileSync(probe, "ok", "utf8");
-    fs.unlinkSync(probe);
+    const probeTarget = fs.existsSync(rpDir) ? rpDir : rootAbs;
+    fs.accessSync(probeTarget, fs.constants.W_OK);
     rpWritable = true;
   } catch {
     rpWritable = false;
@@ -166,15 +206,18 @@ export async function runDoctor(repoRoot: string): Promise<DoctorReport> {
 
   // 5. Credentials (presence only, never print values)
   const llmVars = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"];
-  const setLlmVars = llmVars.filter(hasEnv);
-  const envFileExists = fs.existsSync(path.join(rootAbs, ".env"));
-  const hasSonarToken = hasEnv("SONAR_TOKEN");
-  const hasGithubToken = hasEnv("GITHUB_TOKEN") || hasEnv("GH_TOKEN");
+  const setLlmVars = llmVars.filter((k) => getEffectiveEnv(k, envFile) !== undefined);
+  const sonarToken = getEffectiveEnv("SONAR_TOKEN", envFile);
+  const githubToken = getEffectiveEnv("GITHUB_TOKEN", envFile);
+  const ghToken = getEffectiveEnv("GH_TOKEN", envFile);
+  const ghLabel = githubToken ? "GITHUB_TOKEN=SET" : ghToken ? "GH_TOKEN=SET" : "GITHUB_TOKEN=MISSING";
   checks.push({
     id: "credentials",
     label: "Credential presence (values redacted)",
-    status: setLlmVars.length > 0 && hasSonarToken && hasGithubToken ? "PASS" : "BLOCKED",
-    detail: `env_file=${envFileExists}, llm_keys=[${setLlmVars.join(",") || "NONE"}], SONAR_TOKEN=${hasSonarToken ? "SET" : "MISSING"}, GITHUB_TOKEN=${hasGithubToken ? "SET" : "MISSING"}`
+    status: setLlmVars.length > 0 && sonarToken !== undefined && (githubToken !== undefined || ghToken !== undefined)
+      ? "PASS"
+      : "BLOCKED",
+    detail: `env_file=${envFileExists}, llm_keys=[${setLlmVars.join(",") || "NONE"}], SONAR_TOKEN=${sonarToken ? "SET" : "MISSING"}, ${ghLabel}`
   });
 
   // 6. Model availability
@@ -199,12 +242,15 @@ export async function runDoctor(repoRoot: string): Promise<DoctorReport> {
       detail: "tirion binary not found on PATH (install and configure /config vortex)"
     });
   } else {
-    const tirionVer = runSyncCheck("tirion", ["--version"]);
+    const firstBin = tirionLoc.stdout.split(/\r?\n/)[0]?.trim() || "tirion";
+    const tirionVer = runSyncCheck(firstBin, ["--version"]);
     checks.push({
       id: "tirion",
       label: "Tirion CLI & permissions",
-      status: tirionVer.ok ? "PASS" : "WARN",
-      detail: tirionVer.ok ? `${tirionLoc.stdout} (${tirionVer.stdout})` : tirionLoc.stdout
+      status: tirionVer.ok ? "PASS" : "BLOCKED",
+      detail: tirionVer.ok
+        ? `${firstBin} (${tirionVer.stdout})`
+        : `${firstBin} found, but --version failed: ${redactText(tirionVer.stderr || "unknown error")}`
     });
   }
 
@@ -223,44 +269,72 @@ export async function runDoctor(repoRoot: string): Promise<DoctorReport> {
     checks.push({
       id: "disk",
       label: "Disk space",
-      status: "WARN",
+      status: "BLOCKED",
       detail: err instanceof Error ? err.message : String(err)
     });
   }
 
   // 9. SonarQube Cloud config & connectivity
   const sonarProps = parseSonarProperties(path.join(rootAbs, "sonar-project.properties"));
-  const org = process.env.SONAR_ORG ?? sonarProps["sonar.organization"] ?? "";
-  const projectKey = process.env.SONAR_PROJECT_KEY ?? sonarProps["sonar.projectKey"] ?? "";
-  const isPlaceholder = org === "" || org.includes("replace-with-sonar-org");
-  if (!hasSonarToken || isPlaceholder) {
+  const org = getEffectiveEnv("SONAR_ORG", envFile) ?? sonarProps["sonar.organization"] ?? "";
+  const projectKey = getEffectiveEnv("SONAR_PROJECT_KEY", envFile) ?? sonarProps["sonar.projectKey"] ?? "";
+  const isOrgPlaceholder = org === "" || org.includes("replace-with-sonar-org");
+  const isKeyPlaceholder = projectKey === "" || projectKey.includes("replace-with-");
+  if (!sonarToken || isOrgPlaceholder || isKeyPlaceholder) {
     checks.push({
       id: "sonar",
       label: "SonarQube Cloud access",
       status: "BLOCKED",
-      detail: `projectKey=${projectKey || "MISSING"}, org=${isPlaceholder ? "UNCONFIGURED" : org}, SONAR_TOKEN=${hasSonarToken ? "SET" : "MISSING"}`
+      detail: `projectKey=${isKeyPlaceholder ? "UNCONFIGURED" : projectKey}, org=${isOrgPlaceholder ? "UNCONFIGURED" : org}, SONAR_TOKEN=${sonarToken ? "SET" : "MISSING"}`
     });
   } else {
     try {
-      const token = process.env.SONAR_TOKEN ?? "";
-      const auth = Buffer.from(`${token}:`).toString("base64");
-      const resp = await fetch("https://sonarcloud.io/api/authentication/validate", {
+      const auth = Buffer.from(`${sonarToken}:`).toString("base64");
+      const authResp = await fetch("https://sonarcloud.io/api/authentication/validate", {
         headers: { Authorization: `Basic ${auth}` },
         signal: AbortSignal.timeout(8000)
       });
-      const data = (await resp.json()) as { valid?: boolean };
-      checks.push({
-        id: "sonar",
-        label: "SonarQube Cloud access",
-        status: resp.ok && data.valid === true ? "PASS" : "FAIL",
-        detail: `org=${org}, projectKey=${projectKey}, auth_valid=${String(data.valid === true)}`
-      });
+      const authBody = await authResp.text();
+      let authValid = false;
+      try {
+        authValid = (JSON.parse(authBody) as { valid?: boolean }).valid === true;
+      } catch {
+        checks.push({
+          id: "sonar",
+          label: "SonarQube Cloud access",
+          status: "FAIL",
+          detail: `Unexpected non-JSON auth response (HTTP ${authResp.status})`
+        });
+        authValid = false;
+      }
+      if (checks[checks.length - 1]?.id !== "sonar") {
+        if (!authResp.ok || !authValid) {
+          checks.push({
+            id: "sonar",
+            label: "SonarQube Cloud access",
+            status: "FAIL",
+            detail: `org=${org}, projectKey=${projectKey}, auth_valid=false (HTTP ${authResp.status})`
+          });
+        } else {
+          const projUrl = `https://sonarcloud.io/api/components/show?component=${encodeURIComponent(projectKey)}`;
+          const projResp = await fetch(projUrl, {
+            headers: { Authorization: `Basic ${auth}` },
+            signal: AbortSignal.timeout(8000)
+          });
+          checks.push({
+            id: "sonar",
+            label: "SonarQube Cloud access",
+            status: projResp.ok ? "PASS" : "FAIL",
+            detail: `org=${org}, projectKey=${projectKey}, auth_valid=true, project_accessible=${String(projResp.ok)} (HTTP ${projResp.status})`
+          });
+        }
+      }
     } catch (err) {
       checks.push({
         id: "sonar",
         label: "SonarQube Cloud access",
         status: "BLOCKED",
-        detail: `SonarCloud check failed: ${err instanceof Error ? err.message : String(err)}`
+        detail: `SonarCloud check failed: ${redactText(err instanceof Error ? err.message : String(err))}`
       });
     }
   }

@@ -27,14 +27,14 @@ async function main(): Promise<void> {
   const repoRoot = resolveRepoRoot();
   const [command] = process.argv.slice(2);
 
-  // Real CLI always refuses fake engine overrides
-  assertRealEngineTarget(repoRoot);
-
   if (!command || command === "--help" || command === "-h") {
     printHelp();
     process.exitCode = 0;
     return;
   }
+
+  // Real CLI always refuses fake engine overrides
+  assertRealEngineTarget(repoRoot);
 
   if (command === "doctor") {
     const report = await runDoctor(repoRoot);

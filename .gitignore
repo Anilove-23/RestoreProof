@@ -14,10 +14,10 @@ runs/
 
 # Database dumps and scratch data
 *.dump
-*.sql
 *.bak
 *.tar
 *.gz
+dumps/
 
 # Raw agent sessions and implementation guides (keep outside Git)
 .tirion/

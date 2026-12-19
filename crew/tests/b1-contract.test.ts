@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  redactText,
   resolveEvidencePath,
   validateEngineOutcome
 } from "../src/contract.js";
@@ -29,14 +30,18 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
-function makeFakeRunner(timeoutMs = 5000): EngineRunner {
+function makeFakeRunner(
+  options: { timeoutMs?: number; maxOutputBytes?: number; scenario?: string } = {}
+): EngineRunner {
   return new EngineRunner({
     repoRoot,
-    timeoutMs,
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.maxOutputBytes !== undefined ? { maxOutputBytes: options.maxOutputBytes } : {}),
     targetOverride: {
       command: process.execPath,
       baseArgs: [tsxCliPath, fakeEnginePath],
-      allowFakeEngine: true
+      allowFakeEngine: true,
+      ...(options.scenario !== undefined ? { env: { RP_FAKE_SCENARIO: options.scenario } } : {})
     }
   });
 }
@@ -53,7 +58,7 @@ afterEach(() => {
   }
 });
 
-describe("Shared Interface v1 contract examples (TEST ONLY fixtures)", () => {
+describe("Shared Interface v1 contract examples & invariants", () => {
   it("validates READY, MISMATCH, MATCH, ERROR, and CLEANED contract examples", () => {
     const tmpOut = makeTempDir("rp-examples-");
     const readyJson = fs.readFileSync(path.join(examplesDir, "ready.example.json"), "utf8");
@@ -129,13 +134,130 @@ describe("Shared Interface v1 contract examples (TEST ONLY fixtures)", () => {
     expect(cleaned.result.status).toBe("CLEANED");
   });
 
-  it("rejects evidence path traversal and absolute paths", () => {
+  it("rejects traversal, backslash traversal, absolute paths, and allows ..result.json inside outDir", () => {
     const tmpOut = makeTempDir("rp-ev-");
     expect(() => resolveEvidencePath(tmpOut, "../secret.json")).toThrow();
+    expect(() => resolveEvidencePath(tmpOut, "..\\secret.json")).toThrow();
+    expect(() => resolveEvidencePath(tmpOut, "base/../../secret.json")).toThrow();
     expect(() => resolveEvidencePath(tmpOut, path.join(tmpOut, "ok.json"))).toThrow();
+    expect(() => resolveEvidencePath(tmpOut, "/etc/passwd")).toThrow();
+    expect(() => resolveEvidencePath(tmpOut, "C:foo/bar.json")).toThrow();
     expect(resolveEvidencePath(tmpOut, "base/result.json")).toBe(
       path.resolve(tmpOut, "base/result.json")
     );
+    // Legitimate filename starting with two dots inside outDir must not be falsely rejected.
+    expect(resolveEvidencePath(tmpOut, "..result.json")).toBe(
+      path.resolve(tmpOut, "..result.json")
+    );
+  });
+
+  it("rejects symlinks inside outDir that escape outDir (when OS permits symlinks)", () => {
+    const tmpOut = makeTempDir("rp-sym-in-");
+    const outsideDir = makeTempDir("rp-sym-out-");
+    const outsideFile = path.join(outsideDir, "secret.json");
+    fs.writeFileSync(outsideFile, "{}", "utf8");
+    const linkPath = path.join(tmpOut, "escape-link.json");
+    try {
+      fs.symlinkSync(outsideFile, linkPath, "file");
+    } catch {
+      // Unprivileged Windows accounts may disallow file symlinks without Developer Mode.
+      return;
+    }
+    expect(() => resolveEvidencePath(tmpOut, "escape-link.json")).toThrow(/symlink/);
+  });
+
+  it("rejects overlapping IDs, inconsistent counts, negative elapsedMs, and invalid job/attempt", () => {
+    const tmpOut = makeTempDir("rp-inv-");
+    const hash = "a".repeat(64);
+    const makePayload = (overrides: Record<string, unknown>) =>
+      JSON.stringify({
+        v: 1,
+        job: "j01",
+        op: "check",
+        status: "MISMATCH",
+        evidence: "att1/result.json",
+        attempt: "att1",
+        restoreOk: true,
+        expected: 10,
+        actual: 9,
+        missing: [10],
+        extra: [],
+        changed: [],
+        referenceHash: hash,
+        policyHash: hash,
+        dumpHash: hash,
+        elapsedMs: 12,
+        ...overrides
+      });
+
+    // Overlapping missing & changed
+    const overlap = validateEngineOutcome({
+      op: "check",
+      job: "j01",
+      attempt: "att1",
+      expectedReferenceHash: hash,
+      outDirAbs: tmpOut,
+      exitCode: 10,
+      signal: null,
+      stdout: makePayload({ changed: [10] }),
+      stderr: ""
+    });
+    expect(overlap.ok).toBe(false);
+    expect(overlap.result.status).toBe("ERROR");
+
+    // Inconsistent count: expected 10 - missing 0 + extra 0 !== actual 9
+    const badCount = validateEngineOutcome({
+      op: "check",
+      job: "j01",
+      attempt: "att1",
+      expectedReferenceHash: hash,
+      outDirAbs: tmpOut,
+      exitCode: 10,
+      signal: null,
+      stdout: makePayload({ missing: [] }),
+      stderr: ""
+    });
+    expect(badCount.ok).toBe(false);
+
+    // Negative elapsedMs
+    const negElapsed = validateEngineOutcome({
+      op: "check",
+      job: "j01",
+      attempt: "att1",
+      expectedReferenceHash: hash,
+      outDirAbs: tmpOut,
+      exitCode: 10,
+      signal: null,
+      stdout: makePayload({ elapsedMs: -5 }),
+      stderr: ""
+    });
+    expect(negElapsed.ok).toBe(false);
+
+    // Invalid job/attempt produces safe synthetic evidence path
+    const badJob = validateEngineOutcome({
+      op: "check",
+      job: "../evil",
+      attempt: "../att",
+      expectedReferenceHash: hash,
+      outDirAbs: tmpOut,
+      exitCode: 0,
+      signal: null,
+      stdout: "{}",
+      stderr: ""
+    });
+    expect(badJob.ok).toBe(false);
+    expect(badJob.result.evidence).not.toContain("..");
+  });
+
+  it("redacts Authorization Basic, URL query secrets, and JSON secret fields", () => {
+    const raw =
+      'Authorization: Basic dXNlcjpwYXNz postgres://u:p@db/x?password=pw123&token=tok99 {"apiKey":"my-secret-value"}';
+    const clean = redactText(raw);
+    expect(clean).not.toContain("dXNlcjpwYXNz");
+    expect(clean).not.toContain("u:p@");
+    expect(clean).not.toContain("pw123");
+    expect(clean).not.toContain("tok99");
+    expect(clean).not.toContain("my-secret-value");
   });
 });
 
@@ -194,36 +316,46 @@ describe("B1 fake engine child-process boundary & error handling", () => {
     expect(clean.result.status).toBe("CLEANED");
   });
 
-  it("handles ERROR (exit 20), malformed JSON, multi-JSON, timeout, wrong-job, wrong-attempt, traversal, bad exit, stale hash, unsorted IDs", async () => {
+  it("handles ERROR (exit 20), malformed/multi JSON, timeout, overflow, policy mutation, wrong-job/attempt, traversal, bad/unknown exit, stale hash, unsorted/inconsistent counts", async () => {
     const outDir = makeTempDir("rp-b1-errors-");
-    const policy = path.join(outDir, "policy.ts");
-    fs.writeFileSync(
-      policy,
-      'export const excludedData = ["public.orders_recent", "public.scratch"];\n',
-      "utf8"
-    );
-
-    const runner = makeFakeRunner(5000);
+    const runner = makeFakeRunner({ timeoutMs: 5000 });
     const prep = await runner.prepare({ job: "j02", seed: 42, rows: 1000, outDir });
     const refHash = prep.result.status === "READY" ? prep.result.referenceHash : "";
 
-    const cases: Array<{ scenario: string; expectedCode: string; timeoutMs?: number }> = [
+    const cases: Array<{
+      scenario: string;
+      expectedCode: string;
+      timeoutMs?: number;
+      maxOutputBytes?: number;
+    }> = [
       { scenario: "error", expectedCode: "RESTORE_FAILED" },
       { scenario: "malformed-json", expectedCode: "MALFORMED_OUTPUT" },
       { scenario: "multi-json", expectedCode: "MALFORMED_OUTPUT" },
       { scenario: "timeout", expectedCode: "TIMEOUT", timeoutMs: 250 },
+      { scenario: "flood-stdout", expectedCode: "OUTPUT_LIMIT_EXCEEDED", maxOutputBytes: 4096 },
+      { scenario: "mutate-policy", expectedCode: "POLICY_MUTATED" },
       { scenario: "wrong-job", expectedCode: "JOB_MISMATCH" },
       { scenario: "wrong-attempt", expectedCode: "ATTEMPT_MISMATCH" },
       { scenario: "path-traversal", expectedCode: "EVIDENCE_PATH_INVALID" },
       { scenario: "bad-exit-mismatch", expectedCode: "EXIT_STATUS_MISMATCH" },
       { scenario: "unknown-exit", expectedCode: "UNKNOWN_EXIT" },
       { scenario: "stale-hash", expectedCode: "CONTRACT_VIOLATION" },
-      { scenario: "unsorted-ids", expectedCode: "CONTRACT_VIOLATION" }
+      { scenario: "unsorted-ids", expectedCode: "CONTRACT_VIOLATION" },
+      { scenario: "inconsistent-counts", expectedCode: "CONTRACT_VIOLATION" }
     ];
 
     for (const tc of cases) {
-      process.env.RP_FAKE_SCENARIO = tc.scenario;
-      const r = makeFakeRunner(tc.timeoutMs ?? 5000);
+      const policy = path.join(outDir, `policy-${tc.scenario}.ts`);
+      fs.writeFileSync(
+        policy,
+        'export const excludedData = ["public.orders_recent", "public.scratch"];\n',
+        "utf8"
+      );
+      const r = makeFakeRunner({
+        timeoutMs: tc.timeoutMs ?? 5000,
+        ...(tc.maxOutputBytes !== undefined ? { maxOutputBytes: tc.maxOutputBytes } : {}),
+        scenario: tc.scenario
+      });
       const res = await r.check({
         job: "j02",
         policyFile: policy,
@@ -239,7 +371,7 @@ describe("B1 fake engine child-process boundary & error handling", () => {
     }
   });
 
-  it("refuses fake executables and fake env overrides in production runner", () => {
+  it("refuses fake executables, renamed crew/tests paths (forward slashes), fake env overrides, and invalid prepare args", async () => {
     expect(() =>
       new EngineRunner({
         repoRoot,
@@ -251,7 +383,24 @@ describe("B1 fake engine child-process boundary & error handling", () => {
       })
     ).toThrow(FakeEngineRefusedError);
 
+    expect(() =>
+      new EngineRunner({
+        repoRoot,
+        targetOverride: {
+          command: process.execPath,
+          baseArgs: [tsxCliPath, "crew/tests/renamed-mock.ts"],
+          allowFakeEngine: false
+        }
+      })
+    ).toThrow(FakeEngineRefusedError);
+
     process.env.RP_ENGINE_MODE = "fake";
     expect(() => createProductionEngineRunner(repoRoot)).toThrow(FakeEngineRefusedError);
+    delete process.env.RP_ENGINE_MODE;
+
+    const r = makeFakeRunner();
+    const outDir = makeTempDir("rp-bad-prep-");
+    await expect(r.prepare({ job: "j03", seed: 1.5, rows: 1000, outDir })).rejects.toThrow(/seed/);
+    await expect(r.prepare({ job: "j03", seed: 42, rows: 0, outDir })).rejects.toThrow(/rows/);
   });
 });
