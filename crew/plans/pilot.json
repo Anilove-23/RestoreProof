@@ -1,0 +1,13 @@
+{
+  "maxDurationMinutes": 30,
+  "minFreeDiskGiB": 2,
+  "maxModelCalls": 4,
+  "maxTirionCalls": 2,
+  "jobs": [
+    {
+      "job": "pilot01-j01",
+      "seed": 42,
+      "rows": 1000
+    }
+  ]
+}

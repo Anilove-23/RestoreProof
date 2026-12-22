@@ -1,0 +1,7 @@
+{
+  "maxDurationMinutes": 420,
+  "minFreeDiskGiB": 8,
+  "maxModelCalls": 4,
+  "maxTirionCalls": 2,
+  "queueFile": "SET_PATH_TO_workload-1903.jsonl"
+}

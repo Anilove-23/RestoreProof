@@ -2,7 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 
 export const CONTRACT_VERSION = 1 as const;
-export const SAFE_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+// Matches engine/src/model.ts SAFE_JOB and engine/src/policy.ts safeName (max 48 chars).
+export const SAFE_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/;
 export const SHA256_HEX_REGEX = /^[a-f0-9]{64}$/;
 
 export type EngineOp = "prepare" | "check" | "cleanup";
@@ -422,7 +423,10 @@ export function validateEngineOutcome(params: ValidateEngineParams): ValidatedEn
   if (obj.op !== params.op) {
     return fail("OP_MISMATCH", `expected op=${params.op}, got ${String(obj.op)}`);
   }
-  if (params.attempt !== undefined && obj.attempt !== params.attempt) {
+  // Top-level engine/src/cli.ts errors omit `attempt`; preserve real engine error code when exit=20 ERROR.
+  const isTopLevelEngineError =
+    params.exitCode === 20 && obj.status === "ERROR" && obj.attempt === undefined;
+  if (params.attempt !== undefined && !isTopLevelEngineError && obj.attempt !== params.attempt) {
     return fail("ATTEMPT_MISMATCH", `expected attempt=${params.attempt}, got ${String(obj.attempt)}`);
   }
   if (obj.elapsedMs !== undefined && !isValidElapsedMs(obj.elapsedMs)) {

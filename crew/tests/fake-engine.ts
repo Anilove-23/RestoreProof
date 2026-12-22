@@ -73,7 +73,20 @@ async function main(): Promise<void> {
     process.exit(42);
   }
 
-  const refHash = sha256(`ref:${job}:${seed}:${rows}`);
+  let refHash = sha256(`ref:${job}:${seed}:${rows}`);
+  if (op === "check") {
+    const prepFile = path.resolve(outDir, "prepare", "result.json");
+    if (fs.existsSync(prepFile)) {
+      try {
+        const prepObj = JSON.parse(fs.readFileSync(prepFile, "utf8")) as { referenceHash?: string };
+        if (typeof prepObj.referenceHash === "string") {
+          refHash = prepObj.referenceHash;
+        }
+      } catch {
+        // Ignore and use derived fallback.
+      }
+    }
+  }
 
   if (scenario === "error") {
     const rel = `${attempt}/result.json`;

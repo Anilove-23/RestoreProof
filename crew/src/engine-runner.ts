@@ -245,8 +245,25 @@ export class EngineRunner {
     const outDirAbs = requireAbsolutePath(req.outDir, "outDir");
     const policyAbs = requireAbsolutePath(req.policyFile, "policyFile");
     let isPolicyFile = false;
+    let policyRealPath = policyAbs;
     try {
-      isPolicyFile = fs.statSync(policyAbs).isFile();
+      const stat = fs.lstatSync(policyAbs);
+      if (stat.isSymbolicLink()) {
+        return this.syntheticError(
+          "check",
+          req.job,
+          outDirAbs,
+          "POLICY_SYMLINK",
+          `policy file must not be a symlink: ${policyAbs}`,
+          req.attempt,
+          req.expectedReferenceHash
+        );
+      }
+      isPolicyFile = stat.isFile();
+      if (isPolicyFile) {
+        // engine/src/policy.ts checks `realpath(path) === path`, so pass canonical casing.
+        policyRealPath = fs.realpathSync(policyAbs);
+      }
     } catch {
       isPolicyFile = false;
     }
@@ -262,7 +279,7 @@ export class EngineRunner {
       );
     }
 
-    const policyHashBefore = sha256File(policyAbs);
+    const policyHashBefore = sha256File(policyRealPath);
     fs.mkdirSync(outDirAbs, { recursive: true });
 
     const outcome = await this.execute(
@@ -274,7 +291,7 @@ export class EngineRunner {
         "--job",
         req.job,
         "--policy",
-        policyAbs,
+        policyRealPath,
         "--attempt",
         req.attempt,
         "--out",
@@ -287,7 +304,7 @@ export class EngineRunner {
     // Spec invariant: a check may never alter the original policy file.
     let policyMutated = false;
     try {
-      const policyHashAfter = sha256File(policyAbs);
+      const policyHashAfter = sha256File(policyRealPath);
       policyMutated = policyHashAfter !== policyHashBefore;
     } catch {
       policyMutated = true;

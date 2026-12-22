@@ -35,13 +35,13 @@ Status legend: `PASS` | `FAIL` | `BLOCKED` | `IN_PROGRESS` | `TODO`
 
 ---
 
-## B2 — Run two real Omega agents (Post B0–B1)
+## B2 — Run two real Omega agents
 
 | ID | Task | Status | Verification Command / Check | Evidence / Notes |
 | -- | ---- | ------ | ---------------------------- | ---------------- |
-| B2.1 | Implement `Investigator` Omega agent (read-only evidence -> structured diagnosis) | `TODO` | `npm --prefix crew test` | No DB creds or arbitrary shell tools |
-| B2.2 | Implement `RepairCoordinator` + deterministic guard (only `public.orders_recent` exclusion) | `TODO` | `npm --prefix crew test` | Routes clean baseline / ERROR / unknown loss deterministically |
-| B2.3 | Prove end-to-end B2 workflow on test data (pre-H1) and real A3 job (post-H1) | `TODO` | TBD | Requires H1 engine evidence + LLM key |
+| B2.1 | Implement `Investigator` & `RepairCoordinator` Omega agents (`crew/src/agents.ts`) | `PASS` | `npm --prefix crew test` | Built on `@future-agi/omega-sdk` (`agent`, `createOmega`); no DB creds or shell tools; strict JSON parser |
+| B2.2 | Implement deterministic guard (`evaluateRepairGuard`) | `PASS` | `npm --prefix crew test` | Permits only `public.orders_recent` exclusion defect; routes `MATCH` to report, `ERROR` / unknown delta to `NEEDS_REVIEW` / `ESCALATE` |
+| B2.3 | Prove live Omega model call on real A3/H1 job | `BLOCKED` | `npm --prefix crew run cli -- doctor` | Blocked on host: no LLM API key configured (`OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` / `GOOGLE_API_KEY` absent) and Node `v22.14.0` < `22.18.0` |
 
 ---
 
@@ -49,8 +49,9 @@ Status legend: `PASS` | `FAIL` | `BLOCKED` | `IN_PROGRESS` | `TODO`
 
 | ID | Task | Status | Verification Command / Check | Evidence / Notes |
 | -- | ---- | ------ | ---------------------------- | ---------------- |
-| B3.1 | Disposable repair sandbox (`engine/policy.ts` copy + sanitized context only) | `TODO` | `npm --prefix crew test` | Bounded `tirion --prompt` + timeout |
-| B3.2 | Static policy diff validator (reject new files, symlinks, weakened `public.scratch`, no-op) | `TODO` | `npm --prefix crew test` | Never execute candidate TS; max 2 attempts -> `NEEDS_REVIEW` |
+| B3.1 | Disposable repair sandbox + credential stripping + headless `tirion --prompt` runner (`crew/src/repair.ts`) | `PASS` | `npm --prefix crew test` | Strips `GITHUB_TOKEN`, `SONAR_TOKEN`, `DOCKER_HOST`, PG vars; timeout + process-tree kill; saves patch/metadata outside sandbox |
+| B3.2 | Static policy diff validator (no code exec, no new files/symlinks/comments/weakened `public.scratch`, max 2 attempts) | `PASS` | `npm --prefix crew test` | All rejection cases verified; writes `NEEDS_REVIEW.json` after 2 failed attempts |
+| B3.3 | Execute live Tirion headless repair on real `engine/policy.ts` | `BLOCKED` | `npm --prefix crew run cli -- doctor` | `tirion` binary not installed on host PATH |
 
 ---
 
@@ -58,9 +59,10 @@ Status legend: `PASS` | `FAIL` | `BLOCKED` | `IN_PROGRESS` | `TODO`
 
 | ID | Task | Status | Verification Command / Check | Evidence / Notes |
 | -- | ---- | ------ | ---------------------------- | ---------------- |
-| B4.1 | Sequential Omega workflow graph (`prepare..cleanup`) + awaited atomic checkpoints | `TODO` | `npm --prefix crew test` | Uses installed `@future-agi/omega-sdk` resume API |
-| B4.2 | Run/job/step/hash ledger + single-worker lock + effect reconciliation | `TODO` | `npm --prefix crew test` | Reuses valid patch; fresh attempt ID on interrupted restore |
-| B4.3 | Live SIGKILL during verification & `resume` verification | `TODO` | `start` + kill + `resume` | Assert same patch hash, 1 Tirion call, fresh `MATCH`, both PIDs logged |
+| B4.1 | Sequential 8-step Omega `AgentWorkflowRunner` graph (`prepare..cleanup`) + `durability: "sync"` atomic checkpoints (`crew/src/workflow.ts`) | `PASS` | `npm --prefix crew test` | Saves `AgentWorkflowCheckpoint` atomically; resumes via `runner.resume()` with `graphFingerprint` check |
+| B4.2 | Atomic ledger keyed by `(runId, job, step, inputHash)`, single-worker PID lock, corruption/commit guards (`crew/src/ledger.ts`) | `PASS` | `npm --prefix crew test` | Rejects reused run ID, mismatched `pinnedCommit`, corrupted JSON, tampered saved patch SHA-256 |
+| B4.3 | Multi-process `SIGKILL` during `verification` & resume (TEST-ONLY engine/fixtures) | `PASS` | `npm --prefix crew test` | Verified 2 PIDs, identical `patchHash`, `totalTirionCalls === 1`, fresh `cand-a1`, multi-job patch reuse (`b4-crash-resume.test.ts`) |
+| B4.4 | Live crash/resume demo with real PostgreSQL `engine/` + real Tirion | `BLOCKED` | Operator run | Blocked on Docker daemon, Node `22.18+`, `tirion`, and LLM API key |
 
 ---
 
@@ -68,8 +70,8 @@ Status legend: `PASS` | `FAIL` | `BLOCKED` | `IN_PROGRESS` | `TODO`
 
 | ID | Task | Status | Verification Command / Check | Evidence / Notes |
 | -- | ---- | ------ | ---------------------------- | ---------------- |
-| B5.1 | Candidate branch + single draft PR + SonarQube PR/commit binding | `TODO` | `npm --prefix crew run cli -- ...` | Requires `GITHUB_TOKEN`, `SONAR_TOKEN`, real `MATCH` |
-| B5.2 | Failed gate loop (within budget) + stale/pending block + separate `main` gate | `TODO` | TBD | No auto-merge |
+| B5.1 | SonarQube Cloud PR/commit-bound gate checker (`crew/src/gate.ts`) | `PASS` | `npm --prefix crew test` | Blocks on `FAILED`, `PENDING`, `STALE`, `UNAVAILABLE`; returns findings for bounded repair; no auto-merge |
+| B5.2 | Live candidate draft PR + SonarQube Cloud scan + unmodified `main` gate | `BLOCKED` | `npm --prefix crew run cli -- gate` | Blocked on GitHub remote, `GITHUB_TOKEN`, SonarQube project (`org=UNCONFIGURED`), and `SONAR_TOKEN` |
 
 ---
 
@@ -77,9 +79,9 @@ Status legend: `PASS` | `FAIL` | `BLOCKED` | `IN_PROGRESS` | `TODO`
 
 | ID | Task | Status | Verification Command / Check | Evidence / Notes |
 | -- | ---- | ------ | ---------------------------- | ---------------- |
-| B6.1 | `start --run <id> --plan <path>` and `resume --run <id>` | `TODO` | `npm --prefix crew run cli -- ...` | Rejects reused run IDs on `start`; enforces disk/time/spend limits |
-| B6.2 | `runs/<run>/events.jsonl` and `runs/<run>/report.md` generator | `TODO` | `npm --prefix crew test` | Local report always written even if remote gate fails |
-| B6.3 | Pilot run (`pilot01`, 1,000 orders) & 6-hour unattended `night01` run | `TODO` | Unattended run | Pending H1–H3 |
+| B6.1 | `doctor`, `start --run <id> --plan <path>`, `resume --run <id>`, `gate` (`crew/src/cli.ts`) + `--state-dir` support | `PASS` | `npm --prefix crew run cli -- doctor` | Supports JSON & JSONL queues (`crew/plans/pilot.json`, `crew/plans/night.json`); enforces time/disk/model/Tirion caps |
+| B6.2 | `runs/<run>/events.jsonl` and local `runs/<run>/report.md` (`crew/src/report.ts`) | `PASS` | `npm --prefix crew test` | Always writes local report even when remote gate is unavailable; clearly labels `TEST ONLY` runs |
+| B6.3 | Live 1,000-row pilot (`pilot01`) & 6-hour unattended run (`workload-1903.jsonl`) | `BLOCKED` | Unattended run | Blocked on Docker daemon, Node `22.18+`, `tirion`, LLM key, and Sonar/GitHub config. Use `--state-dir D:\RestoreProof\.rp` (`D:` has `131.28 GiB` free vs `C:` `0.21 GiB`). |
 
 ---
 
@@ -87,7 +89,7 @@ Status legend: `PASS` | `FAIL` | `BLOCKED` | `IN_PROGRESS` | `TODO`
 
 | Handoff | Status | Notes |
 | ------- | ------ | ----- |
-| **H0** | `IN_PROGRESS` | Draft ready in `crew/PLAN.md`; blocked on GitHub repo creation & invite |
-| **H1** | `TODO` | Waiting on Person 1 `engine/` commit, setup command, real mismatch JSON, passing control |
-| **H2** | `TODO` | Integrated `crew/` + `engine/` run + SonarQube candidate link |
-| **H3** | `TODO` | Kill/resume demo + 6-hour unattended qualification run |
+| **H0** | `BLOCKED` | Ready in `crew/PLAN.md`; needs public GitHub repo creation, remote push, and Person 1 invite |
+| **H1** | `PARTIAL` | Person 1 delivered verified bundle `c7dfe239` (imported byte-identical at `ce51e45` on `integration/person1-engine`; `npm ci`, `typecheck`, `11/11` tests PASS). Live Docker acceptance/pilot on Person 2 host blocked on Docker daemon + Node `22.18+` + `tirion` + LLM key. |
+| **H2** | `BLOCKED` | Requires real Tirion patch, real Omega trace IDs, live PostgreSQL `MATCH`, and candidate SonarQube link |
+| **H3** | `BLOCKED` | Person 1 delivered `workload-1903.jsonl` (1,903 jobs, ~7h projection, 5.44 GiB retained). Live 6-hour unattended run remains to execute after host blockers are cleared. |
