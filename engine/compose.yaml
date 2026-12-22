@@ -1,0 +1,20 @@
+services:
+  postgres:
+    image: postgres:16.13@sha256:5d143123fdf80462d1778cd4f24b9f7ca13c87174bca19141fb194c5a1ebca59
+    network_mode: none
+    environment:
+      POSTGRES_USER: restoreproof_owner
+      POSTGRES_PASSWORD: ${RP_POSTGRES_PASSWORD:?set private job password}
+      POSTGRES_DB: postgres
+    labels:
+      io.restoreproof.managed: "true"
+      io.restoreproof.job: ${RP_JOB:?set job identifier}
+      io.restoreproof.token: ${RP_OWNER_TOKEN:?set owner token}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U restoreproof_owner -d postgres"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    tmpfs:
+      - /var/lib/postgresql/data:rw,noexec,nosuid,size=4g
+    restart: "no"

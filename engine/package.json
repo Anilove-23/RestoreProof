@@ -1,0 +1,23 @@
+{
+  "name": "restoreproof-engine",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "cli": "tsx src/cli.ts",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "acceptance": "tsx scripts/real-lab-acceptance.ts",
+    "faults": "tsx scripts/fault-acceptance.ts",
+    "fault": "vitest run tests/fault.test.ts",
+    "ownership": "tsx scripts/ownership-check.ts",
+    "profile": "tsx scripts/profile.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.30",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  }
+}
